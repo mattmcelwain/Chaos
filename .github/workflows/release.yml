@@ -1,0 +1,70 @@
+name: Release
+# The app's code lives in the private repository mattmcelwain/Chaos-App. This only builds it and publishes the installers here.
+on:
+  workflow_dispatch:
+    inputs:
+      check_only:
+        description: Only test it. Do not publish anything.
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency: release
+env:
+  GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+  GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/main' || inputs.check_only
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: mattmcelwain/Chaos-App, ref: main, ssh-key: '${{ secrets.CHAOS_CODE_KEY }}', persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci
+      - run: npx install-electron
+      - run: npm test
+      - name: Test the running app
+        run: node test/e2e.mjs
+      - run: node tools/google-key.mjs
+      - run: npm run dist:windows
+      - name: Install it and open it
+        run: node test/windows-check.mjs (Get-Item dist/*.exe).FullName
+      - uses: actions/upload-artifact@v4
+        with: { name: windows-installer, path: dist/Chaos-Coordinator-Setup-*.exe, if-no-files-found: error, retention-days: 3 }
+  release:
+    needs: windows
+    if: github.ref == 'refs/heads/main' || inputs.check_only
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: mattmcelwain/Chaos-App, ref: main, ssh-key: '${{ secrets.CHAOS_CODE_KEY }}', persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: windows-installer, path: from-windows }
+      - run: npm ci
+      - run: npx install-electron
+      - name: Test the running app
+        run: sudo apt-get update && sudo apt-get install -y xvfb && npm run e2e
+      - run: node tools/google-key.mjs
+      - name: Build and sign
+        env:
+          SIGNING_KEY: ${{ secrets.CHAOS_SIGNING_KEY }}
+          CHAOS_KEY: ${{ runner.temp }}/key.pem
+        run: |
+          test -n "$SIGNING_KEY" || { echo "Add the CHAOS_SIGNING_KEY secret first. See PUBLISHING.md"; exit 1; }
+          ( umask 077; printf '%s\n' "$SIGNING_KEY" > "$CHAOS_KEY" )     # brackets: only the key is private, never the app's files
+          npm run release:current
+          npm run release:windows -- from-windows
+          rm -f "$CHAOS_KEY"
+      - name: Install it and open it as an ordinary user
+        run: bash test/install-check.sh release/*/*.deb
+      - name: Publish both
+        if: ${{ !inputs.check_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: npm run release:publish
